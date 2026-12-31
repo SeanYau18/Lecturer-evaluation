@@ -392,7 +392,7 @@ async function verifyAdminToken(req, res, next) {
 
 const app = express();
 app.set('trust proxy', true);
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, timestamp: new Date().toISOString() });
@@ -507,7 +507,7 @@ app.post('/api/public/evaluations', async (req, res) => {
 
     const docRef = await db.collection('evaluations').add(docData);
 
-    // Optional real-time Apps Script webhook push if configured by Admin
+    // Real-time Apps Script bridge push when configured by Admin
     let syncedToSheet = false;
     try {
       const settingsSnap = await db.collection('settings').doc('workspace').get();
@@ -516,21 +516,31 @@ app.post('/api/public/evaluations', async (req, res) => {
         const row = buildSheetRowFromEvaluation(docData);
         const hookRes = await fetch(webhookUrl, {
           method: 'POST',
+          redirect: 'follow',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            action: 'appendRows',
             spreadsheetId: settingsSnap.data()?.spreadsheetId || DEFAULT_SPREADSHEET_ID,
             sheetName: settingsSnap.data()?.evaluationsTab || 'Evaluations',
+            rows: [row],
             row,
           }),
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(12000),
         });
-        if (hookRes.ok) {
+        const hookText = await hookRes.text();
+        let hookJson = null;
+        try {
+          hookJson = JSON.parse(hookText);
+        } catch {
+          hookJson = null;
+        }
+        if (hookRes.ok && (!hookJson || hookJson.ok !== false)) {
           syncedToSheet = true;
           await docRef.update({ syncedToSheet: true, syncedAt: new Date().toISOString() });
         }
       }
     } catch (hookErr) {
-      console.warn('Optional Apps Script webhook skipped/failed (saved safely in Firestore):', hookErr.message);
+      console.warn('Apps Script auto-sync skipped/failed (saved safely in Firestore):', hookErr.message);
     }
 
     return res.status(201).json({
@@ -553,6 +563,75 @@ app.post('/api/admin/ensure-seed', verifyAdminToken, async (_req, res) => {
   } catch (err) {
     console.error('POST /api/admin/ensure-seed error:', err);
     return res.status(500).json({ error: 'Failed to initialize evaluation database.' });
+  }
+});
+
+const ALLOWED_BRIDGE_ACTIONS = new Set([
+  'ping',
+  'appendRows',
+  'pullEvaluations',
+  'pushLecturers',
+  'pullLecturers',
+  'sendPdfEmail',
+]);
+
+app.post('/api/admin/sheet-bridge', verifyAdminToken, async (req, res) => {
+  try {
+    const { action, webhookUrlOverride, ...rest } = req.body || {};
+    if (!ALLOWED_BRIDGE_ACTIONS.has(action)) {
+      return res.status(400).json({ error: 'Unsupported bridge action.' });
+    }
+
+    const settingsSnap = await db.collection('settings').doc('workspace').get();
+    const settings = settingsSnap.exists ? settingsSnap.data() : buildDefaultSettings();
+    const webhookUrl = sanitizeText(webhookUrlOverride || settings.appsScriptWebhookUrl, 500);
+
+    if (!webhookUrl || !webhookUrl.startsWith('https://script.google.com/macros/s/')) {
+      return res.status(400).json({
+        error:
+          'Google Apps Script Web App URL is not configured yet. Follow the 1-minute setup in Sheet Sync & Directory.',
+      });
+    }
+
+    const bridgePayload = {
+      action,
+      spreadsheetId: rest.spreadsheetId || settings.spreadsheetId || DEFAULT_SPREADSHEET_ID,
+      sheetName: rest.sheetName || settings.evaluationsTab || 'Evaluations',
+      lecturersTab: rest.lecturersTab || settings.lecturersTab || 'Lecturers',
+      ...rest,
+    };
+
+    const bridgeRes = await fetch(webhookUrl, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bridgePayload),
+      signal: AbortSignal.timeout(45000),
+    });
+
+    const rawText = await bridgeRes.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return res.status(502).json({
+        error:
+          'The Google Apps Script URL did not return JSON. Make sure you deployed it as a Web App with "Who has access: Anyone" and copied the /exec URL.',
+      });
+    }
+
+    if (!bridgeRes.ok || parsed?.ok === false) {
+      return res.status(502).json({
+        error: parsed?.error || `Apps Script returned status ${bridgeRes.status}`,
+      });
+    }
+
+    return res.json(parsed);
+  } catch (err) {
+    console.error('POST /api/admin/sheet-bridge error:', err);
+    return res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to communicate with Google Apps Script bridge.',
+    });
   }
 });
 

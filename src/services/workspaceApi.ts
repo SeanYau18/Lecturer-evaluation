@@ -1,3 +1,4 @@
+import { auth } from './firebase';
 import { fetchWorkspaceApi } from './googleAuth';
 import type {
   EvaluationSubmission,
@@ -17,6 +18,53 @@ function slugify(text: string): string {
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '') || 'item'
   );
+}
+
+export function isValidAppsScriptUrl(url: string | undefined | null): boolean {
+  const trimmed = (url || '').trim();
+  return trimmed.startsWith('https://script.google.com/macros/s/') && trimmed.length > 45;
+}
+
+async function callAppsScriptBridge<T = Record<string, unknown>>(
+  payload: Record<string, unknown>
+): Promise<T> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('You must be signed in as admin.');
+  const idToken = await user.getIdToken();
+  const res = await fetch('/api/admin/sheet-bridge', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Sheet bridge request failed (${res.status})`);
+  }
+  return data;
+}
+
+export async function testAppsScriptConnection(
+  spreadsheetId: string,
+  webhookUrlOverride?: string
+): Promise<{ title: string; tabs: string[]; userEmail?: string }> {
+  const res = await callAppsScriptBridge<{
+    ok: boolean;
+    title: string;
+    tabs: string[];
+    userEmail?: string;
+  }>({
+    action: 'ping',
+    spreadsheetId,
+    webhookUrlOverride,
+  });
+  return {
+    title: res.title || 'Google Sheet',
+    tabs: res.tabs || [],
+    userEmail: res.userEmail,
+  };
 }
 
 export interface SheetMetadata {
@@ -103,14 +151,28 @@ export async function appendEvaluationsToSheet(
   spreadsheetId: string,
   preferredTab: string,
   submissions: EvaluationSubmission[],
-  clientId?: string
+  opts?: { clientId?: string; appsScriptUrl?: string }
 ): Promise<{ updatedRows: number; tabTitle: string }> {
   if (submissions.length === 0) return { updatedRows: 0, tabTitle: preferredTab };
-  const meta = await getSpreadsheetMetadata(spreadsheetId, clientId);
+  const values = submissions.map(evaluationToSheetRow);
+
+  if (isValidAppsScriptUrl(opts?.appsScriptUrl)) {
+    const res = await callAppsScriptBridge<{ updatedRows?: number; tabTitle?: string }>({
+      action: 'appendRows',
+      spreadsheetId,
+      sheetName: preferredTab,
+      rows: values,
+    });
+    return {
+      updatedRows: res.updatedRows ?? submissions.length,
+      tabTitle: res.tabTitle || preferredTab,
+    };
+  }
+
+  const meta = await getSpreadsheetMetadata(spreadsheetId, opts?.clientId);
   const tabTitle = resolveTabName(meta, preferredTab);
   const id = encodeURIComponent(spreadsheetId.trim());
   const range = encodeURIComponent(`${quoteTab(tabTitle)}!A1:AH1`);
-  const values = submissions.map(evaluationToSheetRow);
 
   const res = await fetchWorkspaceApi<{ updates?: { updatedRows?: number } }>(
     `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
@@ -118,7 +180,7 @@ export async function appendEvaluationsToSheet(
       method: 'POST',
       body: JSON.stringify({ values }),
     },
-    { interactive: true, clientId }
+    { interactive: true, clientId: opts?.clientId }
   );
 
   return {
@@ -140,6 +202,16 @@ function parseSerialOrLabel(raw: string): { serial: number; ym: string; label: s
       ym: `${y}-${String(m + 1).padStart(2, '0')}`,
       label: `${months[m]} ${y}`,
     };
+  }
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})/);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const mi = Number(isoMatch[2]) - 1;
+    if (mi >= 0 && mi < 12) {
+      const target = Date.UTC(y, mi, 1);
+      const serial = Math.round((target - Date.UTC(1899, 11, 30)) / 86400000);
+      return { serial, ym: `${y}-${String(mi + 1).padStart(2, '0')}`, label: `${months[mi]} ${y}` };
+    }
   }
   const parts = trimmed.split(/[\s/-]+/);
   if (parts.length >= 2) {
@@ -164,24 +236,11 @@ function isMeaningfulComment(txt: string | undefined): boolean {
   );
 }
 
-export async function pullEvaluationsFromSheet(
-  spreadsheetId: string,
-  preferredTab: string,
-  clientId?: string
-): Promise<{ batches: HistoricalCourseBatch[]; totalRows: number; tabTitle: string }> {
-  const meta = await getSpreadsheetMetadata(spreadsheetId, clientId);
-  const tabTitle = resolveTabName(meta, preferredTab);
-  const id = encodeURIComponent(spreadsheetId.trim());
-  const range = encodeURIComponent(`${quoteTab(tabTitle)}!A1:AH25000`);
-
-  const data = await fetchWorkspaceApi<{ values?: string[][] }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${range}?valueRenderOption=UNFORMATTED_VALUE`,
-    {},
-    { interactive: true, clientId }
-  );
-
-  const rows = data.values || [];
-  if (rows.length <= 1) return { batches: [], totalRows: 0, tabTitle };
+function aggregateRowsIntoBatches(rows: Array<Array<string | number>>): {
+  batches: HistoricalCourseBatch[];
+  totalRows: number;
+} {
+  if (rows.length <= 1) return { batches: [], totalRows: 0 };
 
   const sessionMap = new Map<string, SessionSummary>();
   let totalRows = 0;
@@ -281,6 +340,39 @@ export async function pullEvaluationsFromSheet(
     });
   }
 
+  return { batches, totalRows };
+}
+
+export async function pullEvaluationsFromSheet(
+  spreadsheetId: string,
+  preferredTab: string,
+  opts?: { clientId?: string; appsScriptUrl?: string }
+): Promise<{ batches: HistoricalCourseBatch[]; totalRows: number; tabTitle: string }> {
+  if (isValidAppsScriptUrl(opts?.appsScriptUrl)) {
+    const res = await callAppsScriptBridge<{
+      rows?: Array<Array<string | number>>;
+      tabTitle?: string;
+    }>({
+      action: 'pullEvaluations',
+      spreadsheetId,
+      sheetName: preferredTab,
+    });
+    const { batches, totalRows } = aggregateRowsIntoBatches(res.rows || []);
+    return { batches, totalRows, tabTitle: res.tabTitle || preferredTab };
+  }
+
+  const meta = await getSpreadsheetMetadata(spreadsheetId, opts?.clientId);
+  const tabTitle = resolveTabName(meta, preferredTab);
+  const id = encodeURIComponent(spreadsheetId.trim());
+  const range = encodeURIComponent(`${quoteTab(tabTitle)}!A1:AH25000`);
+
+  const data = await fetchWorkspaceApi<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${range}?valueRenderOption=UNFORMATTED_VALUE`,
+    {},
+    { interactive: true, clientId: opts?.clientId }
+  );
+
+  const { batches, totalRows } = aggregateRowsIntoBatches(data.values || []);
   return { batches, totalRows, tabTitle };
 }
 
@@ -288,11 +380,8 @@ export async function syncLecturersToSheet(
   spreadsheetId: string,
   preferredTab: string,
   lecturers: LecturerProfile[],
-  clientId?: string
+  opts?: { clientId?: string; appsScriptUrl?: string }
 ): Promise<{ rowCount: number; tabTitle: string }> {
-  const meta = await getSpreadsheetMetadata(spreadsheetId, clientId);
-  const tabTitle = resolveTabName(meta, preferredTab);
-  const id = encodeURIComponent(spreadsheetId.trim());
   const values: string[][] = [
     ['Lecturer', 'Email', 'Courses', 'Historical_Responses', 'Active'],
     ...lecturers
@@ -306,6 +395,20 @@ export async function syncLecturersToSheet(
         l.active ? 'Yes' : 'No',
       ]),
   ];
+
+  if (isValidAppsScriptUrl(opts?.appsScriptUrl)) {
+    const res = await callAppsScriptBridge<{ rowCount?: number; tabTitle?: string }>({
+      action: 'pushLecturers',
+      spreadsheetId,
+      lecturersTab: preferredTab,
+      values,
+    });
+    return { rowCount: res.rowCount ?? lecturers.length, tabTitle: res.tabTitle || preferredTab };
+  }
+
+  const meta = await getSpreadsheetMetadata(spreadsheetId, opts?.clientId);
+  const tabTitle = resolveTabName(meta, preferredTab);
+  const id = encodeURIComponent(spreadsheetId.trim());
   const range = encodeURIComponent(`${quoteTab(tabTitle)}!A1:E${values.length + 10}`);
   await fetchWorkspaceApi(
     `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${range}?valueInputOption=USER_ENTERED`,
@@ -313,7 +416,7 @@ export async function syncLecturersToSheet(
       method: 'PUT',
       body: JSON.stringify({ values }),
     },
-    { interactive: true, clientId }
+    { interactive: true, clientId: opts?.clientId }
   );
   return { rowCount: lecturers.length, tabTitle };
 }
@@ -321,18 +424,31 @@ export async function syncLecturersToSheet(
 export async function pullLecturersFromSheet(
   spreadsheetId: string,
   preferredTab: string,
-  clientId?: string
+  opts?: { clientId?: string; appsScriptUrl?: string }
 ): Promise<Array<{ name: string; email: string; courses: string[]; active: boolean }>> {
-  const meta = await getSpreadsheetMetadata(spreadsheetId, clientId);
-  const tabTitle = resolveTabName(meta, preferredTab);
-  const id = encodeURIComponent(spreadsheetId.trim());
-  const range = encodeURIComponent(`${quoteTab(tabTitle)}!A2:E500`);
-  const data = await fetchWorkspaceApi<{ values?: string[][] }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${range}`,
-    {},
-    { interactive: true, clientId }
-  );
-  return (data.values || [])
+  let rows: Array<Array<string | number>> = [];
+
+  if (isValidAppsScriptUrl(opts?.appsScriptUrl)) {
+    const res = await callAppsScriptBridge<{ rows?: Array<Array<string | number>> }>({
+      action: 'pullLecturers',
+      spreadsheetId,
+      lecturersTab: preferredTab,
+    });
+    rows = res.rows || [];
+  } else {
+    const meta = await getSpreadsheetMetadata(spreadsheetId, opts?.clientId);
+    const tabTitle = resolveTabName(meta, preferredTab);
+    const id = encodeURIComponent(spreadsheetId.trim());
+    const range = encodeURIComponent(`${quoteTab(tabTitle)}!A2:E500`);
+    const data = await fetchWorkspaceApi<{ values?: string[][] }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${id}/values/${range}`,
+      {},
+      { interactive: true, clientId: opts?.clientId }
+    );
+    rows = data.values || [];
+  }
+
+  return rows
     .map((r) => ({
       name: String(r[0] ?? '').trim(),
       email: String(r[1] ?? '').trim(),
@@ -368,8 +484,21 @@ export async function sendPdfReportEmail(
     pdfFilename: string;
     pdfBase64: string;
   },
-  clientId?: string
+  opts?: { clientId?: string; appsScriptUrl?: string }
 ): Promise<{ id: string; threadId?: string }> {
+  if (isValidAppsScriptUrl(opts?.appsScriptUrl)) {
+    const res = await callAppsScriptBridge<{ ok: boolean; id?: string }>({
+      action: 'sendPdfEmail',
+      to: params.to.trim(),
+      cc: params.cc?.trim() || '',
+      subject: params.subject.trim(),
+      bodyText: params.bodyText,
+      pdfFilename: params.pdfFilename,
+      pdfBase64: params.pdfBase64,
+    });
+    return { id: res.id || `gas_${Date.now()}` };
+  }
+
   const boundary = `noesis_eval_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const safeFilename = params.pdfFilename.replace(/["\r\n]/g, '');
   const cleanSubject = params.subject.replace(/[\r\n]/g, ' ');
@@ -407,6 +536,6 @@ export async function sendPdfReportEmail(
       method: 'POST',
       body: JSON.stringify({ raw }),
     },
-    { interactive: true, clientId }
+    { interactive: true, clientId: opts?.clientId }
   );
 }

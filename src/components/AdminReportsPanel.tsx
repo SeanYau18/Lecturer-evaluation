@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../services/firebase';
 import { hasValidAccessToken, resolveClientId } from '../services/googleAuth';
-import { sendPdfReportEmail } from '../services/workspaceApi';
+import { isValidAppsScriptUrl, sendPdfReportEmail } from '../services/workspaceApi';
 import type {
   LecturerProfile,
   SessionSummary,
@@ -297,10 +297,11 @@ export function AdminReportsPanel({
       setErrorMessage('Please enter an email subject.');
       return;
     }
+    const appsScriptUrl = (settings.appsScriptWebhookUrl || '').trim();
     const clientId = resolveClientId(settings.googleClientId);
-    if (!clientId) {
+    if (!isValidAppsScriptUrl(appsScriptUrl) && !clientId) {
       setErrorMessage(
-        'Google Workspace OAuth Client ID is not configured yet. Open the "Sheet Sync & Directory" tab to add your Web Client ID, or download the PDF directly.'
+        'Connect your Google Sheet & Gmail bridge first under the "Sheet Sync & Directory" tab (1-minute setup, no Cloud Console needed), or download the PDF directly.'
       );
       return;
     }
@@ -316,6 +317,7 @@ export function AdminReportsPanel({
     setErrorMessage('');
     try {
       const clientId = resolveClientId(settings.googleClientId);
+      const appsScriptUrl = (settings.appsScriptWebhookUrl || '').trim();
       await sendPdfReportEmail(
         {
           to: recipientEmail.trim(),
@@ -325,7 +327,7 @@ export function AdminReportsPanel({
           pdfFilename: pendingPdf.filename,
           pdfBase64: pendingPdf.base64,
         },
-        clientId
+        { clientId, appsScriptUrl }
       );
 
       // Write immutable audit record to Firestore emailLogs
@@ -363,8 +365,10 @@ export function AdminReportsPanel({
 
   const activeLeadAvg = activeSummary ? getSessionLeadAvg(activeSummary) : 0;
   const activeRecRate = activeSummary ? getSessionRecRate(activeSummary) : null;
+  const hasAppsScriptBridge = isValidAppsScriptUrl(settings.appsScriptWebhookUrl);
   const hasWorkspaceClient = Boolean(resolveClientId(settings.googleClientId));
-  const isTokenReady = workspaceAuthorized || hasValidAccessToken();
+  const hasEmailTransport = hasAppsScriptBridge || hasWorkspaceClient;
+  const isTokenReady = hasAppsScriptBridge || workspaceAuthorized || hasValidAccessToken();
 
   return (
     <div className="stack">
@@ -751,23 +755,28 @@ export function AdminReportsPanel({
                       Sends this PDF summary directly as an attachment from your connected Gmail account.
                     </p>
                   </div>
-                  {!isTokenReady && hasWorkspaceClient && (
-                    <GoogleAuthorizeButton
-                      onClick={() => {
-                        onAuthorizeWorkspace().catch((err) =>
-                          setErrorMessage(err instanceof Error ? err.message : 'Authorization failed.')
-                        );
-                      }}
-                      label="Authorize Gmail & Sheets"
-                    />
+                  {hasAppsScriptBridge ? (
+                    <span className="badge badge-success">Gmail Connected</span>
+                  ) : (
+                    !isTokenReady &&
+                    hasWorkspaceClient && (
+                      <GoogleAuthorizeButton
+                        onClick={() => {
+                          onAuthorizeWorkspace().catch((err) =>
+                            setErrorMessage(err instanceof Error ? err.message : 'Authorization failed.')
+                          );
+                        }}
+                        label="Authorize Gmail & Sheets"
+                      />
+                    )
                   )}
                 </div>
 
-                {!hasWorkspaceClient && (
+                {!hasEmailTransport && (
                   <div className="alert alert-info">
                     <FileText size={18} style={{ flexShrink: 0, marginTop: 2 }} />
                     <div>
-                      <strong>One-time Workspace OAuth setup for direct Gmail sending:</strong> You can already download or preview the PDF above anytime. To enable 1-click Gmail delivery, add your OAuth Web Client ID under the <strong>Sheet Sync &amp; Directory</strong> tab.
+                      <strong>One-time setup for 1-click Gmail sending:</strong> You can already download or preview the PDF above anytime. To enable direct emailing from your Gmail, complete the 1-minute Google Sheet script setup under the <strong>Sheet Sync &amp; Directory</strong> tab.
                     </div>
                   </div>
                 )}

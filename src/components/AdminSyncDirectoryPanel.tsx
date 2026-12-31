@@ -12,6 +12,7 @@ import {
   Save,
   Search,
   Sheet,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -24,9 +25,11 @@ import {
 } from '../services/googleAuth';
 import {
   appendEvaluationsToSheet,
+  isValidAppsScriptUrl,
   pullEvaluationsFromSheet,
   pullLecturersFromSheet,
   syncLecturersToSheet,
+  testAppsScriptConnection,
 } from '../services/workspaceApi';
 import type {
   EmailLog,
@@ -49,16 +52,80 @@ interface AdminSyncDirectoryPanelProps {
 
 const APPS_SCRIPT_SNIPPET = `function doPost(e) {
   try {
-    var payload = JSON.parse(e.postData.contents);
-    var ss = SpreadsheetApp.openById(payload.spreadsheetId);
-    var sheet = ss.getSheetByName(payload.sheetName || 'Evaluations') || ss.getSheets()[0];
-    sheet.appendRow(payload.row);
-    return ContentService.createTextOutput(JSON.stringify({ ok: true }))
-      .setMimeType(ContentService.MimeType.JSON);
+    var data = JSON.parse(e.postData.contents);
+    var action = data.action || 'appendRows';
+    var ss = SpreadsheetApp.openById(data.spreadsheetId);
+
+    if (action === 'ping') {
+      return jsonOut({
+        ok: true,
+        title: ss.getName(),
+        tabs: ss.getSheets().map(function(s) { return s.getName(); }),
+        userEmail: Session.getActiveUser().getEmail()
+      });
+    }
+
+    if (action === 'appendRows') {
+      var evalSheet = ss.getSheetByName(data.sheetName || 'Evaluations') || ss.getSheets()[0];
+      var rows = data.rows || (data.row ? [data.row] : []);
+      if (rows.length > 0) {
+        evalSheet.getRange(evalSheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
+      }
+      return jsonOut({ ok: true, updatedRows: rows.length, tabTitle: evalSheet.getName() });
+    }
+
+    if (action === 'pullEvaluations') {
+      var srcSheet = ss.getSheetByName(data.sheetName || 'Evaluations') || ss.getSheets()[0];
+      var lastRow = srcSheet.getLastRow();
+      var lastCol = Math.min(34, srcSheet.getLastColumn() || 34);
+      var rawRows = lastRow > 0 ? srcSheet.getRange(1, 1, lastRow, lastCol).getValues() : [];
+      var formatted = rawRows.map(function(r) {
+        return r.map(function(cell) {
+          if (cell instanceof Date) {
+            return Utilities.formatDate(cell, Session.getScriptTimeZone(), 'yyyy-MM');
+          }
+          return cell === null || cell === undefined ? '' : cell;
+        });
+      });
+      return jsonOut({ ok: true, rows: formatted, tabTitle: srcSheet.getName() });
+    }
+
+    if (action === 'pushLecturers') {
+      var lecTab = data.lecturersTab || 'Lecturers';
+      var lecSheet = ss.getSheetByName(lecTab) || ss.insertSheet(lecTab);
+      var values = data.values || [];
+      lecSheet.clearContents();
+      if (values.length > 0) {
+        lecSheet.getRange(1, 1, values.length, values[0].length).setValues(values);
+      }
+      return jsonOut({ ok: true, rowCount: Math.max(0, values.length - 1), tabTitle: lecSheet.getName() });
+    }
+
+    if (action === 'pullLecturers') {
+      var lTab = ss.getSheetByName(data.lecturersTab || 'Lecturers');
+      if (!lTab || lTab.getLastRow() < 2) return jsonOut({ ok: true, rows: [] });
+      var lRows = lTab.getRange(2, 1, lTab.getLastRow() - 1, 5).getValues();
+      return jsonOut({ ok: true, rows: lRows });
+    }
+
+    if (action === 'sendPdfEmail') {
+      var bytes = Utilities.base64Decode(data.pdfBase64);
+      var pdfBlob = Utilities.newBlob(bytes, 'application/pdf', data.pdfFilename || 'Evaluation_Summary.pdf');
+      var opts = { attachments: [pdfBlob] };
+      if (data.cc) opts.cc = data.cc;
+      GmailApp.sendEmail(data.to, data.subject, data.bodyText, opts);
+      return jsonOut({ ok: true, id: 'gmail_' + Date.now() });
+    }
+
+    return jsonOut({ ok: false, error: 'Unknown action: ' + action });
   } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: err.message }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonOut({ ok: false, error: err && err.message ? err.message : String(err) });
   }
+}
+
+function jsonOut(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
 }`;
 
 type ConfirmAction =
@@ -79,12 +146,13 @@ export function AdminSyncDirectoryPanel({
 }: AdminSyncDirectoryPanelProps) {
   const [settingsDraft, setSettingsDraft] = useState<WorkspaceSettings>(settings);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [testingBridge, setTestingBridge] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [copiedScript, setCopiedScript] = useState(false);
-  const [showAppsScript, setShowAppsScript] = useState(false);
+  const [showScriptCode, setShowScriptCode] = useState(false);
 
   // Lecturer Directory editing
   const [lecSearch, setLecSearch] = useState('');
@@ -118,11 +186,31 @@ export function AdminSyncDirectoryPanel({
       });
   }, [lecturers, lecSearch]);
 
+  const appsScriptUrl = (settingsDraft.appsScriptWebhookUrl || settings.appsScriptWebhookUrl || '').trim();
+  const hasAppsScript = isValidAppsScriptUrl(appsScriptUrl);
   const effectiveClientId = resolveClientId(settingsDraft.googleClientId || settings.googleClientId);
-  const isWorkspaceConnected = workspaceAuthorized || hasValidAccessToken();
+  const hasAnySheetConnection = hasAppsScript || Boolean(effectiveClientId);
+  const isWorkspaceOAuthConnected = workspaceAuthorized || hasValidAccessToken();
   const sheetUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
     settingsDraft.spreadsheetId || settings.spreadsheetId
   )}/edit`;
+
+  async function saveSettingsToFirestore(nextDraft: WorkspaceSettings) {
+    const updated: WorkspaceSettings = {
+      ...nextDraft,
+      spreadsheetId: nextDraft.spreadsheetId.trim(),
+      evaluationsTab: nextDraft.evaluationsTab.trim() || 'Evaluations',
+      lecturersTab: nextDraft.lecturersTab.trim() || 'Lecturers',
+      googleClientId: (nextDraft.googleClientId || '').trim(),
+      appsScriptWebhookUrl: (nextDraft.appsScriptWebhookUrl || '').trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    await setDoc(doc(db, 'settings', 'workspace'), updated, { merge: true });
+    if (updated.googleClientId) {
+      initGoogleAuth(updated.googleClientId);
+    }
+    return updated;
+  }
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
@@ -130,20 +218,8 @@ export function AdminSyncDirectoryPanel({
     setStatusMsg('');
     setErrorMsg('');
     try {
-      const updated: WorkspaceSettings = {
-        ...settingsDraft,
-        spreadsheetId: settingsDraft.spreadsheetId.trim(),
-        evaluationsTab: settingsDraft.evaluationsTab.trim() || 'Evaluations',
-        lecturersTab: settingsDraft.lecturersTab.trim() || 'Lecturers',
-        googleClientId: settingsDraft.googleClientId.trim(),
-        appsScriptWebhookUrl: settingsDraft.appsScriptWebhookUrl.trim(),
-        updatedAt: new Date().toISOString(),
-      };
-      await setDoc(doc(db, 'settings', 'workspace'), updated, { merge: true });
-      if (updated.googleClientId) {
-        initGoogleAuth(updated.googleClientId);
-      }
-      setStatusMsg('Integration settings saved.');
+      await saveSettingsToFirestore(settingsDraft);
+      setStatusMsg('Settings saved.');
     } catch (err) {
       try {
         handleFirestoreError(err, OperationType.WRITE, 'settings/workspace');
@@ -152,6 +228,30 @@ export function AdminSyncDirectoryPanel({
       }
     } finally {
       setSavingSettings(false);
+    }
+  }
+
+  async function handleSaveAndTestBridge() {
+    setTestingBridge(true);
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      const url = (settingsDraft.appsScriptWebhookUrl || '').trim();
+      if (!isValidAppsScriptUrl(url)) {
+        throw new Error('Please paste a valid Google Apps Script Web App URL starting with https://script.google.com/macros/s/ and ending with /exec');
+      }
+      await saveSettingsToFirestore(settingsDraft);
+      const info = await testAppsScriptConnection(
+        settingsDraft.spreadsheetId || settings.spreadsheetId,
+        url
+      );
+      setStatusMsg(
+        `Connected! Verified spreadsheet "${info.title}" (tabs: ${info.tabs.join(', ')}). Auto-sync & Gmail PDF sending are now active!`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Connection test failed.');
+    } finally {
+      setTestingBridge(false);
     }
   }
 
@@ -231,7 +331,10 @@ export function AdminSyncDirectoryPanel({
     setBusyAction(true);
     setErrorMsg('');
     setStatusMsg('');
-    const clientId = resolveClientId(settingsDraft.googleClientId || settings.googleClientId);
+    const opts = {
+      clientId: effectiveClientId,
+      appsScriptUrl,
+    };
     const sheetId = settingsDraft.spreadsheetId || settings.spreadsheetId;
 
     try {
@@ -240,7 +343,7 @@ export function AdminSyncDirectoryPanel({
           sheetId,
           settingsDraft.evaluationsTab || 'Evaluations',
           unsyncedEvaluations,
-          clientId
+          opts
         );
         const now = new Date().toISOString();
         for (const ev of unsyncedEvaluations) {
@@ -261,7 +364,7 @@ export function AdminSyncDirectoryPanel({
         const pulled = await pullEvaluationsFromSheet(
           sheetId,
           settingsDraft.evaluationsTab || 'Evaluations',
-          clientId
+          opts
         );
         for (const b of pulled.batches) {
           await setDoc(doc(db, 'historicalCourseBatches', b.id), {
@@ -286,14 +389,14 @@ export function AdminSyncDirectoryPanel({
           sheetId,
           settingsDraft.lecturersTab || 'Lecturers',
           lecturers,
-          clientId
+          opts
         );
         setStatusMsg(`Exported ${res.rowCount} lecturers to Google Sheet (${res.tabTitle} tab).`);
       } else if (confirmAction.kind === 'pull-lecturers') {
         const rows = await pullLecturersFromSheet(
           sheetId,
           settingsDraft.lecturersTab || 'Lecturers',
-          clientId
+          opts
         );
         let updatedCount = 0;
         const now = new Date().toISOString();
@@ -413,95 +516,130 @@ export function AdminSyncDirectoryPanel({
         </div>
       )}
 
-      {/* Google Sheet Sync Control Center */}
+      {/* Google Sheet & Gmail Direct Connection Card */}
       <section className="card">
         <div className="card-header">
           <div>
             <div className="row" style={{ marginBottom: 4 }}>
               <Sheet size={18} color="var(--success)" />
               <span className="badge badge-success">Agent Folder → Noesis</span>
-              {unsyncedEvaluations.length > 0 ? (
+              {hasAppsScript ? (
+                <span className="badge badge-success">Live Auto-Sync &amp; Gmail Connected</span>
+              ) : (
+                <span className="badge badge-warn">Setup Required (1 Minute)</span>
+              )}
+              {unsyncedEvaluations.length > 0 && (
                 <span className="badge badge-warn">
                   {unsyncedEvaluations.length} Pending Sheet Sync
                 </span>
-              ) : (
-                <span className="badge badge-neutral">All Submissions Synced</span>
               )}
             </div>
             <h2 className="card-title">{settingsDraft.spreadsheetTitle || 'Lecturer Evaluation Database'}</h2>
             <p className="card-desc">
-              Sync new student evaluations to your Google Sheet, refresh historical analytics from sheet edits, and authorize Gmail report delivery.
+              Connect directly through your Google Sheet&apos;s built-in Apps Script so every student evaluation syncs automatically in real time and PDF reports email straight from your Gmail.
             </p>
           </div>
           <div className="row">
             <a href={sheetUrl} target="_blank" rel="noopener noreferrer" className="btn btn-secondary">
               <ExternalLink size={15} /> Open Google Sheet
             </a>
-            {isWorkspaceConnected ? (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => {
-                  revokeAccessToken();
-                  onWorkspaceRevoked();
-                  setStatusMsg('Disconnected Google Workspace session token.');
-                }}
-              >
-                Disconnect Workspace Token
-              </button>
-            ) : (
-              <GoogleAuthorizeButton
-                onClick={() => {
-                  setErrorMsg('');
-                  onAuthorizeWorkspace().catch((err) =>
-                    setErrorMsg(err instanceof Error ? err.message : 'Workspace authorization failed.')
-                  );
-                }}
-                label="Authorize Google Workspace"
-              />
-            )}
           </div>
         </div>
 
-        {!effectiveClientId && (
-          <div className="alert alert-info">
-            <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <strong>Complete one-time OAuth Web Client ID setup for browser Sheets &amp; Gmail access:</strong>
-              <ol style={{ margin: '0.4rem 0 0', paddingLeft: '1.25rem', lineHeight: 1.65 }}>
-                <li>
-                  Open{' '}
-                  <a
-                    href={`https://console.cloud.google.com/auth/clients?project=${GCP_PROJECT_ID}&utm_source=antigravity`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    OAuth Clients
-                  </a>{' '}
-                  and copy the Web Client ID (ending in <code>.apps.googleusercontent.com</code>), ensuring this site&apos;s URL (<code>{window.location.origin}</code>) is listed under Authorized JavaScript origins.
-                </li>
-                <li>
-                  Ensure your account is listed under{' '}
-                  <a
-                    href={`https://console.cloud.google.com/auth/audience?project=${GCP_PROJECT_ID}&utm_source=antigravity`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    OAuth Audience / Test Users
-                  </a>{' '}
-                  if the app is in Testing mode.
-                </li>
-                <li>Paste the Web Client ID below and click <strong>Save Settings</strong>.</li>
-              </ol>
+        {/* Simple 1-Minute Apps Script Setup Box */}
+        <div
+          style={{
+            padding: '1.1rem 1.15rem',
+            background: hasAppsScript ? 'var(--bg-canvas)' : 'var(--accent-gold-soft)',
+            borderRadius: 'var(--radius-md)',
+            border: '1px solid var(--border-hairline)',
+            marginBottom: '1.25rem',
+          }}
+        >
+          <div className="row-between" style={{ marginBottom: '0.6rem' }}>
+            <div className="row">
+              <Sparkles size={16} color="var(--accent-gold)" />
+              <strong style={{ fontSize: '0.94rem' }}>
+                {hasAppsScript
+                  ? 'Google Sheet & Gmail Bridge Active'
+                  : '1-Minute Setup: Connect Google Sheet & Gmail (No Cloud Console Needed)'}
+              </strong>
+            </div>
+            <div className="row">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(APPS_SCRIPT_SNIPPET);
+                  setCopiedScript(true);
+                  window.setTimeout(() => setCopiedScript(false), 2500);
+                }}
+              >
+                {copiedScript ? <Check size={14} /> : <Copy size={14} />}
+                {copiedScript ? 'Copied Script!' : '1. Copy Script'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowScriptCode((v) => !v)}
+              >
+                {showScriptCode ? 'Hide Code' : 'View Code'}
+              </button>
             </div>
           </div>
-        )}
 
+          <ol style={{ margin: '0 0 0.85rem', paddingLeft: '1.25rem', fontSize: '0.86rem', lineHeight: 1.65, color: 'var(--ink-primary)' }}>
+            <li>
+              Click <strong>1. Copy Script</strong> above, then open{' '}
+              <a href={sheetUrl} target="_blank" rel="noopener noreferrer">
+                <strong>Lecturer Evaluation Database</strong>
+              </a>{' '}
+              in Google Sheets.
+            </li>
+            <li>
+              In the Google Sheet top menu, click <strong>Extensions → Apps Script</strong>, delete any existing text in <code>Code.gs</code>, paste the copied script, and press <strong>Save</strong>.
+            </li>
+            <li>
+              Click the blue <strong>Deploy → New deployment</strong> button → click the gear icon → choose <strong>Web app</strong> → set <em>Execute as</em>: <strong>Me</strong> and <em>Who has access</em>: <strong>Anyone</strong> → click <strong>Deploy</strong> and approve Google&apos;s permission popup.
+            </li>
+            <li>
+              Copy the <strong>Web app URL</strong> (ends with <code>/exec</code>), paste it below, and click <strong>Save &amp; Test Connection</strong>.
+            </li>
+          </ol>
+
+          {showScriptCode && <pre className="code-block" style={{ marginBottom: '0.85rem' }}>{APPS_SCRIPT_SNIPPET}</pre>}
+
+          <div className="row" style={{ alignItems: 'flex-end' }}>
+            <div className="field" style={{ flex: '1 1 320px' }}>
+              <label htmlFor="set-webhook">Google Apps Script Web App URL</label>
+              <input
+                id="set-webhook"
+                className="input"
+                placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                value={settingsDraft.appsScriptWebhookUrl || ''}
+                onChange={(e) =>
+                  setSettingsDraft({ ...settingsDraft, appsScriptWebhookUrl: e.target.value })
+                }
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleSaveAndTestBridge}
+              disabled={testingBridge}
+            >
+              {testingBridge ? <span className="spinner" /> : <CheckCircle2 size={15} />}
+              {testingBridge ? 'Testing...' : 'Save & Test Connection'}
+            </button>
+          </div>
+        </div>
+
+        {/* Action buttons */}
         <div className="row" style={{ gap: '0.75rem', marginBottom: '1.15rem' }}>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={unsyncedEvaluations.length === 0 || !effectiveClientId}
+            disabled={unsyncedEvaluations.length === 0 || !hasAnySheetConnection}
             onClick={() => setConfirmAction({ kind: 'push-evals' })}
           >
             <Upload size={15} /> Sync Pending to Google Sheet ({unsyncedEvaluations.length})
@@ -509,53 +647,12 @@ export function AdminSyncDirectoryPanel({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={!effectiveClientId}
+            disabled={!hasAnySheetConnection}
             onClick={() => setConfirmAction({ kind: 'pull-evals' })}
           >
             <RefreshCw size={15} /> Refresh Analytics from Google Sheet
           </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowAppsScript((v) => !v)}
-          >
-            {showAppsScript ? 'Hide' : 'Optional:'} Instant Zero-Click Auto-Sync Script
-          </button>
         </div>
-
-        {showAppsScript && (
-          <div
-            style={{
-              padding: '1rem',
-              background: 'var(--bg-canvas)',
-              borderRadius: 'var(--radius-md)',
-              border: '1px solid var(--border-hairline)',
-              marginBottom: '1.25rem',
-            }}
-          >
-            <div className="row-between" style={{ marginBottom: '0.5rem' }}>
-              <strong style={{ fontSize: '0.9rem' }}>
-                Optional Real-Time Auto-Push Bridge (Google Apps Script)
-              </strong>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(APPS_SCRIPT_SNIPPET);
-                  setCopiedScript(true);
-                  window.setTimeout(() => setCopiedScript(false), 2000);
-                }}
-              >
-                {copiedScript ? <Check size={14} /> : <Copy size={14} />}
-                {copiedScript ? 'Copied Script' : 'Copy Script'}
-              </button>
-            </div>
-            <p style={{ margin: '0 0 0.6rem', fontSize: '0.83rem', color: 'var(--ink-secondary)' }}>
-              Want every student submission pushed to your Google Sheet within 1 second even when you are not signed into the Admin page? In your Google Sheet click <strong>Extensions → Apps Script</strong>, paste the snippet below, click <strong>Deploy → New deployment → Web app</strong> (Execute as: <em>Me</em>, Who has access: <em>Anyone</em>), and paste the Web App URL into Settings below.
-            </p>
-            <pre className="code-block">{APPS_SCRIPT_SNIPPET}</pre>
-          </div>
-        )}
 
         <form onSubmit={handleSaveSettings} className="stack">
           <div className="form-grid-3">
@@ -588,40 +685,71 @@ export function AdminSyncDirectoryPanel({
             </div>
           </div>
 
-          <div className="form-grid-2">
-            <div className="field">
-              <label htmlFor="set-client-id">Google OAuth 2.0 Web Client ID (for Sheets &amp; Gmail)</label>
-              <input
-                id="set-client-id"
-                className="input"
-                placeholder="1234567890-xxxx.apps.googleusercontent.com"
-                value={settingsDraft.googleClientId || ''}
-                onChange={(e) => setSettingsDraft({ ...settingsDraft, googleClientId: e.target.value })}
-              />
+          <details style={{ fontSize: '0.85rem', color: 'var(--ink-secondary)' }}>
+            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+              Advanced Alternative: Browser OAuth Client ID (only if not using Apps Script above)
+            </summary>
+            <div className="stack" style={{ marginTop: '0.75rem' }}>
+              <div className="row" style={{ alignItems: 'flex-end' }}>
+                <div className="field" style={{ flex: 1 }}>
+                  <label htmlFor="set-client-id">Google OAuth 2.0 Web Client ID</label>
+                  <input
+                    id="set-client-id"
+                    className="input"
+                    placeholder="1234567890-xxxx.apps.googleusercontent.com"
+                    value={settingsDraft.googleClientId || ''}
+                    onChange={(e) =>
+                      setSettingsDraft({ ...settingsDraft, googleClientId: e.target.value })
+                    }
+                  />
+                </div>
+                {effectiveClientId && !isWorkspaceOAuthConnected && (
+                  <GoogleAuthorizeButton
+                    onClick={() => {
+                      setErrorMsg('');
+                      onAuthorizeWorkspace().catch((err) =>
+                        setErrorMsg(err instanceof Error ? err.message : 'Workspace authorization failed.')
+                      );
+                    }}
+                    label="Authorize Browser OAuth"
+                  />
+                )}
+                {isWorkspaceOAuthConnected && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      revokeAccessToken();
+                      onWorkspaceRevoked();
+                    }}
+                  >
+                    Disconnect OAuth Token
+                  </button>
+                )}
+              </div>
+              <span style={{ fontSize: '0.78rem', color: 'var(--ink-muted)' }}>
+                Manage clients in{' '}
+                <a
+                  href={`https://console.cloud.google.com/auth/clients?project=${GCP_PROJECT_ID}&utm_source=antigravity`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Google Cloud OAuth Clients
+                </a>
+                .
+              </span>
             </div>
-            <div className="field">
-              <label htmlFor="set-webhook">Optional Apps Script Auto-Sync Webhook URL</label>
-              <input
-                id="set-webhook"
-                className="input"
-                placeholder="https://script.google.com/macros/s/.../exec"
-                value={settingsDraft.appsScriptWebhookUrl || ''}
-                onChange={(e) =>
-                  setSettingsDraft({ ...settingsDraft, appsScriptWebhookUrl: e.target.value })
-                }
-              />
-            </div>
-          </div>
+          </details>
 
           <div className="row-between">
             <span style={{ fontSize: '0.8rem', color: 'var(--ink-muted)' }}>
               {settings.lastSheetSyncAt
                 ? `Last synced: ${new Date(settings.lastSheetSyncAt).toLocaleString()}`
-                : 'Not yet synced from browser'}
+                : 'Ready to connect'}
             </span>
             <button type="submit" className="btn btn-secondary" disabled={savingSettings}>
               {savingSettings ? <span className="spinner" /> : <Save size={15} />}
-              Save Integration Settings
+              Save Sheet Settings
             </button>
           </div>
         </form>
@@ -707,7 +835,7 @@ export function AdminSyncDirectoryPanel({
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={!effectiveClientId}
+              disabled={!hasAnySheetConnection}
               onClick={() => setConfirmAction({ kind: 'pull-lecturers' })}
             >
               <Download size={14} /> Import from Sheet
@@ -715,7 +843,7 @@ export function AdminSyncDirectoryPanel({
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={!effectiveClientId}
+              disabled={!hasAnySheetConnection}
               onClick={() => setConfirmAction({ kind: 'push-lecturers' })}
             >
               <Upload size={14} /> Push to Sheet
