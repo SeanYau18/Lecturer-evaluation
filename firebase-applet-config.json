@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyCuavtQWEuaiJTX_Z4Yxm-J5s3gGWh9OTg",
+  "appId": "1:823423737363:web:c59e1d1ba640489d53e9e6",
+  "authDomain": "neon-wind-8ds98.firebaseapp.com",
+  "messagingSenderId": "823423737363",
+  "projectId": "neon-wind-8ds98",
+  "projectNumber": "823423737363",
+  "storageBucket": "neon-wind-8ds98.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "lecturer-eval-db"
+}

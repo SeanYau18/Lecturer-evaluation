@@ -1,0 +1,241 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection formConfigs (ID: 'active') -> fields: title: string (required, <=160), subtitle: string (<=400), welcomeNote: string (<=800), thankYouTitle: string (<=160), thankYouMessage: string (<=600), showFacilitiesSection: bool, showProgrammeSection: bool, courses: list (required, <=100), subjectsByCourse: map (<=100), intakes: list (<=200), leadQuestions: list (required, <=20), facQuestions: list (required, <=20), customQuestions: list (<=30), updatedAt: string (<=40), updatedBy: string (<=160)
+// - Collection evaluations (ID: auto) -> fields: course: string (required, <=100), intakeLabel: string (required, <=40), intakeYm: string (<=20), intakeSerial: number, subject: string (required, <=120), lecturer: string (required, <=120), leadScores: list (<=10), facScores: list (<=10), commentsLecturer: string (<=3000), suggestions: string (<=3000), followUpCourse: string (<=200), recommendProg: string (<=20), otherComments: string (<=3000), customAnswers: map (<=30), leadAvg: number (0..5), leadPct: number (0..1), facPct: number (0..1), sessionKey: string (required, <=260), submittedAt: string (required, <=40), syncedToSheet: bool (required), syncedAt: string (<=40). All evaluation payload fields immutable after server creation.
+// - Collection historicalCourseBatches (ID: course slug) -> fields: course: string (required, <=100), sessionCount: number (required, 0..5000), responseCount: number (required, 0..500000), sessions: list (required, <=2000), updatedAt: string (<=40)
+// - Collection lecturers (ID: lecturer slug) -> fields: name: string (required, 1..120), fullName: string (<=160), email: string (required, empty or valid email <=180), courses: list (<=50), historicalResponses: number (0..500000), active: bool (required), updatedAt: string (<=40)
+// - Collection settings (ID: 'workspace') -> fields: spreadsheetId: string (required, 1..120), spreadsheetTitle: string (<=200), evaluationsTab: string (required, 1..100), lecturersTab: string (required, 1..100), googleClientId: string (<=200), appsScriptWebhookUrl: string (empty or https URL <=500), senderOrgName: string (<=120), defaultEmailSubject: string (<=200), defaultEmailBody: string (<=3000), lastSheetSyncAt: string (<=40), updatedAt: string (<=40)
+// - Collection emailLogs (ID: auto) -> fields: lecturer: string (required, 1..120), recipientEmail: string (required, valid email <=180), sessionKey: string (required, 1..300), sessionLabel: string (<=240), subject: string (required, 1..240), responseCount: number (0..500000), leadAvg: number (0..5), sentAt: string (required, <=40), sentByEmail: string (valid email <=180), sentByUid: string (required, == request.auth.uid)
+//
+// Access Matrix:
+// - /formConfigs/{configId} -> get/list: admin; create/update: admin (configId == 'active' + isValidFormConfig); delete: denied. Public student reads happen via backend Admin SDK (/api/public/form-config).
+// - /evaluations/{evaluationId} -> get/list/delete: admin; create: denied on client (server Admin SDK only via /api/public/evaluations); update: admin -> mutable fields ['syncedToSheet', 'syncedAt'] only + isValidEvaluation.
+// - /historicalCourseBatches/{courseId} -> get/list/create/update/delete: admin (+ isValidHistoricalBatch on writes).
+// - /lecturers/{lecturerId} -> get/list/create/update/delete: admin (+ isValidLecturer on writes). Public student lecturer names served without emails via backend Admin SDK.
+// - /settings/{settingId} -> get/list: admin; create/update: admin (settingId == 'workspace' + isValidWorkspaceSettings); delete: denied.
+// - /emailLogs/{logId} -> get/list: admin; create: admin (sentByUid == request.auth.uid, sentByEmail == request.auth.token.email + isValidEmailLog); update/delete: denied (immutable audit trail).
+// - All other paths -> denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'sean.me91@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() <= 180
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    function isOptionalEmail(email) {
+      return email is string && (email == '' || isValidEmail(email));
+    }
+
+    function isOptionalHttpsUrl(url) {
+      return url is string
+        && url.size() <= 500
+        && (url == '' || url.matches("^https://.*"));
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isOptionalList(data, field, maxLen) {
+      return !(field in data) || (data[field] is list && data[field].size() <= maxLen);
+    }
+
+    function isOptionalMap(data, field, maxLen) {
+      return !(field in data) || (data[field] is map && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumberRange(data, field, minVal, maxVal) {
+      return !(field in data)
+        || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidFormConfig(data) {
+      return data.keys().hasAll(['title', 'courses', 'leadQuestions', 'facQuestions'])
+        && data.keys().hasOnly([
+          'title', 'subtitle', 'welcomeNote', 'thankYouTitle', 'thankYouMessage',
+          'showFacilitiesSection', 'showProgrammeSection', 'courses', 'subjectsByCourse',
+          'intakes', 'leadQuestions', 'facQuestions', 'customQuestions', 'updatedAt', 'updatedBy'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && isOptionalString(data, 'subtitle', 400)
+        && isOptionalString(data, 'welcomeNote', 800)
+        && isOptionalString(data, 'thankYouTitle', 160)
+        && isOptionalString(data, 'thankYouMessage', 600)
+        && isOptionalBool(data, 'showFacilitiesSection')
+        && isOptionalBool(data, 'showProgrammeSection')
+        && data.courses is list && data.courses.size() <= 100
+        && isOptionalMap(data, 'subjectsByCourse', 100)
+        && isOptionalList(data, 'intakes', 200)
+        && data.leadQuestions is list && data.leadQuestions.size() <= 20
+        && data.facQuestions is list && data.facQuestions.size() <= 20
+        && isOptionalList(data, 'customQuestions', 30)
+        && isOptionalString(data, 'updatedAt', 40)
+        && isOptionalString(data, 'updatedBy', 160);
+    }
+
+    function isValidEvaluation(data) {
+      return data.keys().hasAll([
+          'course', 'intakeLabel', 'subject', 'lecturer', 'sessionKey', 'submittedAt', 'syncedToSheet'
+        ])
+        && data.keys().hasOnly([
+          'course', 'intakeLabel', 'intakeYm', 'intakeSerial', 'subject', 'lecturer',
+          'leadScores', 'facScores', 'commentsLecturer', 'suggestions', 'followUpCourse',
+          'recommendProg', 'otherComments', 'customAnswers', 'leadAvg', 'leadPct', 'facPct',
+          'sessionKey', 'submittedAt', 'syncedToSheet', 'syncedAt'
+        ])
+        && data.course is string && data.course.size() >= 1 && data.course.size() <= 100
+        && data.intakeLabel is string && data.intakeLabel.size() >= 1 && data.intakeLabel.size() <= 40
+        && isOptionalString(data, 'intakeYm', 20)
+        && isOptionalNumberRange(data, 'intakeSerial', 0, 100000)
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+        && data.lecturer is string && data.lecturer.size() >= 1 && data.lecturer.size() <= 120
+        && isOptionalList(data, 'leadScores', 10)
+        && isOptionalList(data, 'facScores', 10)
+        && isOptionalString(data, 'commentsLecturer', 3000)
+        && isOptionalString(data, 'suggestions', 3000)
+        && isOptionalString(data, 'followUpCourse', 200)
+        && isOptionalString(data, 'recommendProg', 20)
+        && isOptionalString(data, 'otherComments', 3000)
+        && isOptionalMap(data, 'customAnswers', 30)
+        && isOptionalNumberRange(data, 'leadAvg', 0, 5)
+        && isOptionalNumberRange(data, 'leadPct', 0, 1)
+        && isOptionalNumberRange(data, 'facPct', 0, 1)
+        && data.sessionKey is string && data.sessionKey.size() >= 1 && data.sessionKey.size() <= 260
+        && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 40
+        && data.syncedToSheet is bool
+        && isOptionalString(data, 'syncedAt', 40);
+    }
+
+    function isValidHistoricalBatch(data) {
+      return data.keys().hasAll(['course', 'sessionCount', 'responseCount', 'sessions'])
+        && data.keys().hasOnly(['course', 'sessionCount', 'responseCount', 'sessions', 'updatedAt'])
+        && data.course is string && data.course.size() >= 1 && data.course.size() <= 100
+        && data.sessionCount is number && data.sessionCount >= 0 && data.sessionCount <= 5000
+        && data.responseCount is number && data.responseCount >= 0 && data.responseCount <= 500000
+        && data.sessions is list && data.sessions.size() <= 2000
+        && isOptionalString(data, 'updatedAt', 40);
+    }
+
+    function isValidLecturer(data) {
+      return data.keys().hasAll(['name', 'email', 'active'])
+        && data.keys().hasOnly([
+          'name', 'fullName', 'email', 'courses', 'historicalResponses', 'active', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptionalString(data, 'fullName', 160)
+        && isOptionalEmail(data.email)
+        && isOptionalList(data, 'courses', 50)
+        && isOptionalNumberRange(data, 'historicalResponses', 0, 500000)
+        && data.active is bool
+        && isOptionalString(data, 'updatedAt', 40);
+    }
+
+    function isValidWorkspaceSettings(data) {
+      return data.keys().hasAll(['spreadsheetId', 'evaluationsTab', 'lecturersTab'])
+        && data.keys().hasOnly([
+          'spreadsheetId', 'spreadsheetTitle', 'evaluationsTab', 'lecturersTab',
+          'googleClientId', 'appsScriptWebhookUrl', 'senderOrgName',
+          'defaultEmailSubject', 'defaultEmailBody', 'lastSheetSyncAt', 'updatedAt'
+        ])
+        && data.spreadsheetId is string && data.spreadsheetId.size() >= 1 && data.spreadsheetId.size() <= 120
+        && isOptionalString(data, 'spreadsheetTitle', 200)
+        && data.evaluationsTab is string && data.evaluationsTab.size() >= 1 && data.evaluationsTab.size() <= 100
+        && data.lecturersTab is string && data.lecturersTab.size() >= 1 && data.lecturersTab.size() <= 100
+        && isOptionalString(data, 'googleClientId', 200)
+        && (!('appsScriptWebhookUrl' in data) || isOptionalHttpsUrl(data.appsScriptWebhookUrl))
+        && isOptionalString(data, 'senderOrgName', 120)
+        && isOptionalString(data, 'defaultEmailSubject', 200)
+        && isOptionalString(data, 'defaultEmailBody', 3000)
+        && isOptionalString(data, 'lastSheetSyncAt', 40)
+        && isOptionalString(data, 'updatedAt', 40);
+    }
+
+    function isValidEmailLog(data) {
+      return data.keys().hasAll(['lecturer', 'recipientEmail', 'sessionKey', 'subject', 'sentAt', 'sentByUid'])
+        && data.keys().hasOnly([
+          'lecturer', 'recipientEmail', 'sessionKey', 'sessionLabel', 'subject',
+          'responseCount', 'leadAvg', 'sentAt', 'sentByEmail', 'sentByUid'
+        ])
+        && data.lecturer is string && data.lecturer.size() >= 1 && data.lecturer.size() <= 120
+        && isValidEmail(data.recipientEmail)
+        && data.sessionKey is string && data.sessionKey.size() >= 1 && data.sessionKey.size() <= 300
+        && isOptionalString(data, 'sessionLabel', 240)
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240
+        && isOptionalNumberRange(data, 'responseCount', 0, 500000)
+        && isOptionalNumberRange(data, 'leadAvg', 0, 5)
+        && data.sentAt is string && data.sentAt.size() >= 1 && data.sentAt.size() <= 40
+        && (!('sentByEmail' in data) || isValidEmail(data.sentByEmail))
+        && data.sentByUid is string && data.sentByUid.size() >= 1 && data.sentByUid.size() <= 128;
+    }
+
+    match /formConfigs/{configId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() && configId == 'active' && isValidFormConfig(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /evaluations/{evaluationId} {
+      allow get, list, delete: if isAdmin();
+      allow create: if false;
+      allow update: if isAdmin()
+        && isValidEvaluation(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['syncedToSheet', 'syncedAt'])
+        && areImmutableFieldsUnchanged([
+          'course', 'intakeLabel', 'intakeYm', 'intakeSerial', 'subject', 'lecturer',
+          'leadScores', 'facScores', 'commentsLecturer', 'suggestions', 'followUpCourse',
+          'recommendProg', 'otherComments', 'customAnswers', 'leadAvg', 'leadPct', 'facPct',
+          'sessionKey', 'submittedAt'
+        ]);
+    }
+
+    match /historicalCourseBatches/{courseId} {
+      allow get, list, delete: if isAdmin();
+      allow create, update: if isAdmin() && isValidHistoricalBatch(request.resource.data);
+    }
+
+    match /lecturers/{lecturerId} {
+      allow get, list, delete: if isAdmin();
+      allow create, update: if isAdmin() && isValidLecturer(request.resource.data);
+    }
+
+    match /settings/{settingId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() && settingId == 'workspace' && isValidWorkspaceSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /emailLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.sentByUid == request.auth.uid
+        && request.resource.data.get('sentByEmail', '') == request.auth.token.email
+        && isValidEmailLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

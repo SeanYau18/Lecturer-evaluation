@@ -1,0 +1,147 @@
+{
+  "entities": {
+    "FormConfig": {
+      "title": "Evaluation Form Configuration",
+      "description": "Editable form schema, questions, sections, and dropdown catalogs displayed on the student evaluation page.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 160 },
+        "subtitle": { "type": "string", "maxLength": 400 },
+        "welcomeNote": { "type": "string", "maxLength": 800 },
+        "thankYouTitle": { "type": "string", "maxLength": 160 },
+        "thankYouMessage": { "type": "string", "maxLength": 600 },
+        "showFacilitiesSection": { "type": "boolean" },
+        "showProgrammeSection": { "type": "boolean" },
+        "courses": { "type": "array" },
+        "subjectsByCourse": { "type": "object" },
+        "intakes": { "type": "array" },
+        "leadQuestions": { "type": "array" },
+        "facQuestions": { "type": "array" },
+        "customQuestions": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 40 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["title", "courses", "leadQuestions", "facQuestions"]
+    },
+    "EvaluationSubmission": {
+      "title": "Student Evaluation Submission",
+      "description": "Individual student evaluation submitted via the public evaluation form and synced to Google Sheets.",
+      "type": "object",
+      "properties": {
+        "course": { "type": "string", "maxLength": 100 },
+        "intakeLabel": { "type": "string", "maxLength": 40 },
+        "intakeYm": { "type": "string", "maxLength": 20 },
+        "intakeSerial": { "type": "number" },
+        "subject": { "type": "string", "maxLength": 120 },
+        "lecturer": { "type": "string", "maxLength": 120 },
+        "leadScores": { "type": "array" },
+        "facScores": { "type": "array" },
+        "commentsLecturer": { "type": "string", "maxLength": 3000 },
+        "suggestions": { "type": "string", "maxLength": 3000 },
+        "followUpCourse": { "type": "string", "maxLength": 200 },
+        "recommendProg": { "type": "string", "maxLength": 20 },
+        "otherComments": { "type": "string", "maxLength": 3000 },
+        "customAnswers": { "type": "object" },
+        "leadAvg": { "type": "number" },
+        "leadPct": { "type": "number" },
+        "facPct": { "type": "number" },
+        "sessionKey": { "type": "string", "maxLength": 260 },
+        "submittedAt": { "type": "string", "maxLength": 40 },
+        "syncedToSheet": { "type": "boolean" },
+        "syncedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["course", "intakeLabel", "subject", "lecturer", "sessionKey", "submittedAt", "syncedToSheet"]
+    },
+    "HistoricalCourseBatch": {
+      "title": "Historical Course Evaluation Batch",
+      "description": "Aggregated session summaries and student comments grouped by course, imported from historical records or synced from Google Sheets.",
+      "type": "object",
+      "properties": {
+        "course": { "type": "string", "maxLength": 100 },
+        "sessionCount": { "type": "number" },
+        "responseCount": { "type": "number" },
+        "sessions": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["course", "sessionCount", "responseCount", "sessions"]
+    },
+    "LecturerProfile": {
+      "title": "Lecturer Directory Entry",
+      "description": "Lecturer profile with email address for sending PDF summary reports and assigned courses.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "fullName": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 180 },
+        "courses": { "type": "array" },
+        "historicalResponses": { "type": "number" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["name", "email", "active"]
+    },
+    "WorkspaceSettings": {
+      "title": "Workspace & Sheet Integration Settings",
+      "description": "Target Google Sheet configuration, OAuth client settings, optional auto-sync webhook, and default email templates.",
+      "type": "object",
+      "properties": {
+        "spreadsheetId": { "type": "string", "maxLength": 120 },
+        "spreadsheetTitle": { "type": "string", "maxLength": 200 },
+        "evaluationsTab": { "type": "string", "maxLength": 100 },
+        "lecturersTab": { "type": "string", "maxLength": 100 },
+        "googleClientId": { "type": "string", "maxLength": 200 },
+        "appsScriptWebhookUrl": { "type": "string", "maxLength": 500 },
+        "senderOrgName": { "type": "string", "maxLength": 120 },
+        "defaultEmailSubject": { "type": "string", "maxLength": 200 },
+        "defaultEmailBody": { "type": "string", "maxLength": 3000 },
+        "lastSheetSyncAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["spreadsheetId", "evaluationsTab", "lecturersTab"]
+    },
+    "EmailLog": {
+      "title": "Lecturer Report Email Log",
+      "description": "Append-only audit record of PDF feedback summary emails sent to lecturers.",
+      "type": "object",
+      "properties": {
+        "lecturer": { "type": "string", "maxLength": 120 },
+        "recipientEmail": { "type": "string", "maxLength": 180 },
+        "sessionKey": { "type": "string", "maxLength": 300 },
+        "sessionLabel": { "type": "string", "maxLength": 240 },
+        "subject": { "type": "string", "maxLength": 240 },
+        "responseCount": { "type": "number" },
+        "leadAvg": { "type": "number" },
+        "sentAt": { "type": "string", "maxLength": 40 },
+        "sentByEmail": { "type": "string", "maxLength": 180 },
+        "sentByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["lecturer", "recipientEmail", "sessionKey", "subject", "sentAt", "sentByUid"]
+    }
+  },
+  "firestore": {
+    "/formConfigs/{configId}": {
+      "schema": "FormConfig",
+      "description": "Admin-managed active evaluation form definition"
+    },
+    "/evaluations/{evaluationId}": {
+      "schema": "EvaluationSubmission",
+      "description": "Live student evaluation submissions created via backend API and synced to Google Sheets"
+    },
+    "/historicalCourseBatches/{courseId}": {
+      "schema": "HistoricalCourseBatch",
+      "description": "Aggregated historical session data grouped by course"
+    },
+    "/lecturers/{lecturerId}": {
+      "schema": "LecturerProfile",
+      "description": "Lecturer directory with email addresses for PDF summary delivery"
+    },
+    "/settings/{settingId}": {
+      "schema": "WorkspaceSettings",
+      "description": "Google Sheets, Gmail template, and OAuth integration settings"
+    },
+    "/emailLogs/{logId}": {
+      "schema": "EmailLog",
+      "description": "Immutable log of evaluation summary PDFs emailed to lecturers"
+    }
+  }
+}
